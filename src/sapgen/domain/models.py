@@ -294,11 +294,37 @@ class DecisionSupportItem(StrictModel):
     provenance: Provenance = Field(default_factory=Provenance)
 
 
+class SAPTable(StrictModel):
+    headers: list[str] = Field(min_length=1)
+    rows: list[list[str]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def require_matching_columns(self) -> SAPTable:
+        if any(len(row) != len(self.headers) for row in self.rows):
+            raise ValueError("Each table row must have the same number of columns as the header")
+        return self
+
+    def markdown_lines(self) -> list[str]:
+        def format_row(cells: list[str]) -> str:
+            values = [
+                value.replace("\\", "\\\\")
+                .replace("|", r"\|")
+                .replace("\r\n", "\n")
+                .replace("\r", "\n")
+                .replace("\n", "<br>")
+                for value in cells
+            ]
+            return "| " + " | ".join(values) + " |"
+
+        return [format_row(row) for row in [self.headers, ["---"] * len(self.headers), *self.rows]]
+
+
 class SAPSection(StrictModel):
     id: str
     title: str
     body_markdown: str
     source_paths: list[str] = Field(default_factory=list)
+    tables_by_line: dict[int, SAPTable] = Field(default_factory=dict)
 
 
 class SAPIR(StrictModel):
@@ -385,6 +411,7 @@ class PipelineResult(StrictModel):
     docx_path: str
     tfl_docx_path: str
     validation_path: str
+    evidence_coverage_path: str | None = None
     report: ValidationReport
     harness_session_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)

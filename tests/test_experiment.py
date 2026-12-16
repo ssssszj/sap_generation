@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from sapgen.experiment.adapters import DirectLLMNativeAdapter
+from sapgen.experiment.adapters import DirectLLMNativeAdapter, DSHSAPAdapter
 from sapgen.experiment.judge import SemanticJudge
 from sapgen.experiment.llm import LLMCallResult, OpenAIChatClient
 from sapgen.experiment.rubrics import SAP7_RUBRICS
@@ -40,6 +40,21 @@ class FlakyStructuredClient:
             elapsed_ms=1,
             finish_reason="stop",
         )
+
+
+def test_dsh_adapter_passes_reasoning_budget_to_harness(tmp_path: Path) -> None:
+    adapter = DSHSAPAdapter(
+        experiment_root=tmp_path,
+        api_key="not-used",
+        base_url="https://example.test",
+        model="test-model",
+        max_tokens=100,
+        reasoning_effort="low",
+        node_executable=None,
+        dsh_js=None,
+    )
+
+    assert adapter.harness.config.reasoning_effort == "low"
 
 
 def test_sample_has_twenty_unique_studies_and_three_named_methods() -> None:

@@ -110,16 +110,9 @@ function Write-JsonFile {
 
 function Write-MethodScoreComparison {
     param(
-        [Parameter(Mandatory)][string]$SummaryPath,
         [Parameter(Mandatory)][string]$BatchReportPath,
-        [Parameter(Mandatory)][string]$NativeBaselinePath
+        [Parameter(Mandatory)][string]$BatchRoot
     )
-
-    $summary = Read-JsonFile -Path $SummaryPath
-    if ($null -eq $summary) {
-        Write-Warning "Cannot print method scores; summary is unavailable: $SummaryPath"
-        return
-    }
 
     $batchReport = Read-JsonFile -Path $BatchReportPath
     if ($null -eq $batchReport) {
@@ -139,28 +132,46 @@ function Write-MethodScoreComparison {
         ($freshDshRows | Measure-Object -Property weighted_score -Average).Average
     )
 
-    $nativeByStudy = @{}
-    $nativeMatches = @($summary.methods | Where-Object method -eq "direct_llm_native")
-    if ($nativeMatches.Count -gt 0) {
-        foreach ($row in @($summary.study_method_scores | Where-Object method -eq "direct_llm_native")) {
-            $nativeByStudy[[string]$row.study_id] = [double]$row.weighted_score
-        }
-        $nativeMean = [double]$nativeMatches[0].mean_weighted_score
-        $nativeCount = [int]$nativeMatches[0].completed_studies
-        $nativeLabel = "current experiment"
-    }
-    elseif (Test-Path -LiteralPath $NativeBaselinePath) {
-        foreach ($row in @(Import-Csv -LiteralPath $NativeBaselinePath)) {
-            $nativeByStudy[[string]$row.study_id] = [double]$row.weighted_score
-        }
-        $nativeMean = ($nativeByStudy.Values | Measure-Object -Average).Average
-        $nativeCount = $nativeByStudy.Count
-        $nativeLabel = "historical frozen baseline"
-    }
-    else {
-        Write-Warning "Cannot compare methods; no direct_llm_native scores or frozen baseline exist."
+    $nativePointer = Read-JsonFile -Path (Join-Path $script:experimentRoot "native-current.json")
+    if ($null -eq $nativePointer) {
+        Write-Warning "No input-matched native batch. Run scripts/run-native-benchmark.py --mode New."
         return
     }
+    $nativeBatchRoot = Join-Path $script:batchesRoot ([string]$nativePointer.batch_id)
+    $nativeMetadata = Read-JsonFile -Path (Join-Path $nativeBatchRoot "batch.json")
+    $nativeReport = Read-JsonFile -Path (Join-Path $nativeBatchRoot "report.json")
+    if ($null -eq $nativeMetadata -or $null -eq $nativeReport) {
+        Write-Warning "The current native batch has no complete metadata or report."
+        return
+    }
+    $sample = Read-JsonFile -Path $script:samplePath
+    foreach ($question in @($sample.questions)) {
+        $studyId = [string]$question.study_id
+        $dshInput = Join-Path $BatchRoot "runs\$studyId\input\protocol_input.txt"
+        $nativeHashProperty = $nativeMetadata.input_hashes.PSObject.Properties[$studyId]
+        if (
+            -not (Test-Path -LiteralPath $dshInput) -or
+            $null -eq $nativeHashProperty -or
+            (Get-FileHash -LiteralPath $dshInput -Algorithm SHA256).Hash.ToLowerInvariant() -ne
+                [string]$nativeHashProperty.Value
+        ) {
+            Write-Warning "Native and DSH model-visible inputs differ. This batch cannot be compared with the native batch."
+            return
+        }
+    }
+    $nativeByStudy = @{}
+    foreach ($row in @($nativeReport.rows | Where-Object evaluation_status -eq "complete")) {
+        if ($null -ne $row.weighted_score) {
+            $nativeByStudy[[string]$row.study_id] = [double]$row.weighted_score
+        }
+    }
+    if ($nativeByStudy.Count -eq 0) {
+        Write-Warning "The input-matched native batch has no successful evaluations yet."
+        return
+    }
+    $nativeMean = ($nativeByStudy.Values | Measure-Object -Average).Average
+    $nativeCount = $nativeByStudy.Count
+    $nativeLabel = "matched batch $($nativePointer.batch_id)"
 
     Write-Host ""
     Write-Host "Native LLM vs current-batch DSH SAP scores"
@@ -172,11 +183,17 @@ function Write-MethodScoreComparison {
     $pairedNativeTotal = 0.0
     $pairedDshTotal = 0.0
     $pairedCount = 0
+    $pairedDeltas = @()
+    $dshWins = 0
     foreach ($row in $freshDshRows) {
         $studyId = [string]$row.study_id
         if ($nativeByStudy.ContainsKey($studyId)) {
-            $pairedNativeTotal += [double]$nativeByStudy[$studyId]
-            $pairedDshTotal += [double]$row.weighted_score
+            $nativeScore = [double]$nativeByStudy[$studyId]
+            $dshScore = [double]$row.weighted_score
+            $pairedNativeTotal += $nativeScore
+            $pairedDshTotal += $dshScore
+            $pairedDeltas += ($dshScore - $nativeScore)
+            if ($dshScore -gt $nativeScore) { $dshWins += 1 }
             $pairedCount += 1
         }
     }
@@ -187,6 +204,23 @@ function Write-MethodScoreComparison {
         $pairedDelta = $pairedDshMean - $pairedNativeMean
         Write-Host ("Paired comparison (n={0}): native={1:N2}, dsh={2:N2}, delta={3:+0.00;-0.00;0.00} points" -f `
             $pairedCount, $pairedNativeMean, $pairedDshMean, $pairedDelta)
+        Write-Host ("DSH wins: {0}/{1} paired studies" -f $dshWins, $pairedCount)
+        if ($pairedCount -eq 20 -and $nativeCount -eq 20) {
+            $sumSquares = 0.0
+            foreach ($delta in $pairedDeltas) {
+                $sumSquares += [math]::Pow([double]$delta - $pairedDelta, 2)
+            }
+            # Student-t critical value for a two-sided 95% interval with 19 degrees of freedom.
+            $margin = 2.093 * [math]::Sqrt(($sumSquares / 19.0) / 20.0)
+            Write-Host ("Paired delta 95% CI: [{0:+0.00;-0.00;0.00}, {1:+0.00;-0.00;0.00}] points" -f `
+                ($pairedDelta - $margin), ($pairedDelta + $margin))
+            $meetsTarget = $pairedDelta -ge 10.0
+            Write-Host ("Target (20/20 judged, paired delta >= +10.00): {0}" -f `
+                $(if ($meetsTarget) { "MET" } else { "NOT MET" }))
+        }
+        else {
+            Write-Warning "The +10-point target and 95% interval require all 20 paired scores."
+        }
     }
 
     if ($nativeCount -ne $freshDshRows.Count) {
@@ -215,6 +249,30 @@ function Resolve-ProjectPath {
         return [System.IO.Path]::GetFullPath($Value)
     }
     return [System.IO.Path]::GetFullPath((Join-Path $script:projectRoot $Value))
+}
+
+function Get-GeneratorFingerprint {
+    param([switch]$Legacy)
+
+    $files = @(
+        "src\sapgen\ingest\documents.py",
+        "src\sapgen\ingest\extractor.py",
+        "src\sapgen\modules\analysis_design.py",
+        "src\sapgen\modules\complex_data.py",
+        "src\sapgen\modules\quality_support.py",
+        "src\sapgen\generation.py",
+        "src\sapgen\chapter_guidance.py",
+        "src\sapgen\pipeline.py",
+        "src\sapgen\harness\deepseek.py"
+    )
+    if (-not $Legacy) {
+        $files += "src\sapgen\repair.py"
+        $files += "src\sapgen\experiment\adapters.py"
+        $files += "src\sapgen\experiment\runner.py"
+    }
+    return (@($files | ForEach-Object {
+        (Get-FileHash -LiteralPath (Join-Path $script:projectRoot $_) -Algorithm SHA256).Hash
+    }) -join ":")
 }
 
 function Test-BenchmarkEnvironment {
@@ -276,7 +334,26 @@ function Test-BenchmarkEnvironment {
     if ($null -eq $sample -or @($sample.questions).Count -ne 20) {
         throw "Benchmark sample must contain exactly 20 studies."
     }
-    Write-Host "Benchmark preflight OK: 20 studies; Python, API key, and runtime configuration available."
+    $probeCode = @'
+import sys
+from pathlib import Path
+from sapgen.experiment.runner import ExperimentRunner
+from sapgen.experiment.llm import OpenAIChatClient
+
+runner = ExperimentRunner(Path(sys.argv[1]))
+config = runner._config()
+client = OpenAIChatClient(
+    api_key=runner._api_key(), model=config["model"],
+    base_url=config["api_base_url"], max_tokens=64,
+    timeout_seconds=30, max_attempts=1,
+)
+client.complete([{"role": "user", "content": "Reply OK"}])
+'@
+    & $script:python -c $probeCode $script:projectRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw "Model gateway probe failed. Check gateway connectivity and QNY_API_KEY before generating or judging."
+    }
+    Write-Host "Benchmark preflight OK: 20 studies; runtime and model gateway available."
 }
 
 function Test-FreshGeneration {
@@ -449,6 +526,24 @@ function Restore-GenerationFromBatch {
         -Destination (Join-Path $workingRoot "candidate.md")
 }
 
+function Restore-InputFromBatch {
+    param(
+        [Parameter(Mandatory)][string]$StudyId,
+        [Parameter(Mandatory)][string]$BatchRoot
+    )
+
+    $batchInputRoot = Join-Path $BatchRoot "runs\$StudyId\input"
+    $workingInputRoot = Join-Path $script:experimentRoot "runs\$StudyId\input"
+    New-Item -ItemType Directory -Force -Path $workingInputRoot | Out-Null
+    foreach ($fileName in @("protocol_input.txt", "crf_not_provided.txt", "manifest.json")) {
+        $source = Join-Path $batchInputRoot $fileName
+        if (-not (Test-Path -LiteralPath $source)) {
+            throw "Batch input snapshot is missing: $source"
+        }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $workingInputRoot $fileName) -Force
+    }
+}
+
 function Save-EvaluationToBatch {
     param(
         [Parameter(Mandatory)][string]$StudyId,
@@ -506,6 +601,11 @@ if ($needsState) {
             started_at_epoch = $now.ToUnixTimeMilliseconds() / 1000.0
             created_at = $now.ToString("o")
             method = "dsh_sap"
+            model = (Read-JsonFile -Path (Join-Path $experimentRoot "config.json")).model
+            judge_model = (Read-JsonFile -Path (Join-Path $experimentRoot "config.json")).judge_model
+            dsh_reasoning_effort = (Read-JsonFile -Path (Join-Path $experimentRoot "config.json")).dsh_reasoning_effort
+            fingerprint_version = 3
+            generator_fingerprint = Get-GeneratorFingerprint
         }
         Write-JsonFile -Value $state -Path $statePath
         $batchRoot = Initialize-BatchStorage -BatchState $state
@@ -515,6 +615,29 @@ if ($needsState) {
     }
     else {
         $state = Read-JsonFile -Path $statePath
+        $currentConfig = Read-JsonFile -Path (Join-Path $experimentRoot "config.json")
+        if (
+            $null -ne $state.PSObject.Properties["model"] -and
+            ([string]$state.model -ne [string]$currentConfig.model -or
+                [string]$state.judge_model -ne [string]$currentConfig.judge_model -or
+                (
+                    $null -ne $state.PSObject.Properties["dsh_reasoning_effort"] -and
+                    [string]$state.dsh_reasoning_effort -ne [string]$currentConfig.dsh_reasoning_effort
+                ))
+        ) {
+            throw "The model configuration changed since this batch started. Use -RunMode New."
+        }
+        if (
+            $null -ne $state.PSObject.Properties["generator_fingerprint"] -and
+            [string]$state.generator_fingerprint -ne $(
+                if (
+                    $null -ne $state.PSObject.Properties["fingerprint_version"] -and
+                    [int]$state.fingerprint_version -ge 2
+                ) { Get-GeneratorFingerprint } else { Get-GeneratorFingerprint -Legacy }
+            )
+        ) {
+            throw "The DSH generator code changed since this batch started. Use -RunMode New."
+        }
         $batchRoot = Initialize-BatchStorage -BatchState $state
         Write-Host "Run mode: Resume"
         Write-Host "Resuming DSH-only batch: $($state.run_id)"
@@ -532,7 +655,8 @@ else {
 }
 
 $sample = Read-JsonFile -Path $samplePath
-$questions = @($sample.questions)
+$allQuestions = @($sample.questions)
+$questions = $allQuestions
 $offset = $StartAt - 1
 if ($offset -ge $questions.Count) {
     throw "StartAt $StartAt exceeds sample size $($questions.Count)."
@@ -550,6 +674,7 @@ if ($runGeneration) {
     foreach ($question in $questions) {
         $index += 1
         $studyId = [string]$question.study_id
+        Restore-InputFromBatch -StudyId $studyId -BatchRoot $batchRoot
         $methodRoot = Join-Path $batchRoot "runs\$studyId\dsh_sap"
         $runPath = Join-Path $methodRoot "run.json"
         $run = Read-JsonFile -Path $runPath
@@ -580,6 +705,7 @@ if ($runJudge) {
     foreach ($question in $questions) {
         $index += 1
         $studyId = [string]$question.study_id
+        Restore-InputFromBatch -StudyId $studyId -BatchRoot $batchRoot
         $methodRoot = Join-Path $batchRoot "runs\$studyId\dsh_sap"
         $runPath = Join-Path $methodRoot "run.json"
         $candidatePath = Join-Path $methodRoot "candidate.md"
@@ -628,7 +754,7 @@ if ($Phase -in @("all", "judge", "summarize")) {
 }
 
 $rows = @()
-foreach ($question in $questions) {
+foreach ($question in $allQuestions) {
     $studyId = [string]$question.study_id
     $methodRoot = Join-Path $batchRoot "runs\$studyId\dsh_sap"
     $run = Read-JsonFile -Path (Join-Path $methodRoot "run.json")
@@ -685,10 +811,8 @@ Write-Host "Evaluation: $completeEvaluation complete, $failedEvaluation failed"
 Write-Host "Batch directory: $batchRoot"
 Write-Host "Report: $reportPath"
 Write-Host "DSH-only scores: $scoreCsvPath"
-Write-Host "Scores: $(Join-Path $experimentRoot 'scores.csv')"
-Write-Host "Summary: $(Join-Path $experimentRoot 'summary.json')"
+Write-Host "Legacy aggregate (may mix input versions): $(Join-Path $experimentRoot 'summary.json')"
 Write-MethodScoreComparison `
-    -SummaryPath (Join-Path $experimentRoot "summary.json") `
     -BatchReportPath $reportPath `
-    -NativeBaselinePath (Join-Path $projectRoot "benchmark\baselines\direct_llm_native_scores.csv")
+    -BatchRoot $batchRoot
 

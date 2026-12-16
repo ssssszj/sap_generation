@@ -111,6 +111,26 @@ function renderResult(result) {
   ];
   document.querySelector("#artifacts").innerHTML = artifacts.map(([label, file]) =>
     `<a href="/api/runs/${result.run_id}/artifacts/${file}">${label}</a>`).join("");
+  const countsNode = document.querySelector("#issue-counts");
+  if (result.evidence_coverage_path) {
+    const link = document.createElement("a");
+    link.href = "/api/runs/" + encodeURIComponent(result.run_id) + "/artifacts/evidence-coverage.json";
+    link.textContent = "证据覆盖报告";
+    document.querySelector("#artifacts").append(link);
+  }
+  for (const [name, item] of Object.entries(result.metadata?.source_coverage || {})) {
+    const node = document.createElement("div");
+    node.textContent = name + " · 模型输入覆盖 " + item.selected_blocks + "/" +
+      item.indexed_blocks + " 个片段 · 解析批注 " + item.field_annotations +
+      " 条 · 结构化引用 " + item.ir_citations + " 条";
+    countsNode.append(node);
+  }
+  for (const warning of result.metadata?.coverage_warnings || []) {
+    const node = document.createElement("div");
+    node.className = "severity-warning";
+    node.textContent = warning;
+    countsNode.append(node);
+  }
   const table = document.querySelector("#issue-table");
   table.innerHTML = "";
   for (const issue of result.report.issues) {

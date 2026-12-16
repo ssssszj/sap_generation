@@ -350,6 +350,7 @@ class ExperimentRunner:
                 base_url=config["api_base_url"],
                 model=config["model"],
                 max_tokens=int(config["max_output_tokens"]),
+                reasoning_effort=config.get("dsh_reasoning_effort"),
                 node_executable=self._runtime_path("SAPGEN_DSH_NODE", "dsh_node"),
                 dsh_js=self._runtime_path("SAPGEN_DSH_JS", "dsh_js"),
             )

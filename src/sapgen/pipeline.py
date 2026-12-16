@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shutil
 import uuid
 from pathlib import Path
@@ -10,6 +11,7 @@ from sapgen.exporters import SAPDocxExporter, TFLDocxExporter
 from sapgen.generation import HarnessChapterGenerator, HarnessDraftReviewer, SectionGenerator
 from sapgen.harness.base import HarnessAdapter
 from sapgen.ingest import DocumentIngestor, SAPIRExtractor
+from sapgen.ingest.selection import source_coverage
 from sapgen.modules import (
     AnalysisDesignModule,
     ComplexDataModule,
@@ -81,7 +83,20 @@ class SAPGenerationPipeline:
             copied_inputs = self._copy_inputs(input_paths, inputs_dir)
             self._event(run_id, "inputs.accepted", {"files": [str(p) for p in copied_inputs]})
             corpus = self.ingestor.ingest(copied_inputs)
-            self._event(run_id, "evidence.indexed", {"chunks": len(corpus.chunks)})
+            indexed = source_coverage(corpus)
+            coverage_path = run_dir / "evidence-coverage.json"
+
+            def save_coverage(state):
+                coverage_path.write_text(
+                    json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
+            save_coverage(indexed)
+            self._event(run_id, "evidence.indexed", {
+                "chunks": len(corpus.chunks), "documents": indexed["documents"],
+            })
+            if indexed["warnings"]:
+                raise ValueError(" · ".join(indexed["warnings"]))
 
             used_harness = False
             if seed_ir is None:
@@ -102,6 +117,11 @@ class SAPGenerationPipeline:
                 },
             )
 
+            extracted = source_coverage(corpus, ir)
+            save_coverage(extracted)
+            self._event(run_id, "evidence.extracted", {
+                "documents": extracted["documents"], "warnings": extracted["warnings"],
+            })
             for module in self.modules:
                 ir = module.enrich(ir)
                 self._event(
@@ -117,7 +137,7 @@ class SAPGenerationPipeline:
                     ir = repairer.repair(
                         ir,
                         report,
-                        source_context=corpus.to_prompt(),
+                        corpus=corpus,
                         session_id=f"{harness_session_id}-repair-{attempt}",
                     )
                     report = self.rules.validate(ir)
@@ -141,13 +161,17 @@ class SAPGenerationPipeline:
                 HarnessChapterGenerator(self.harness).generate(
                     ir,
                     session_id=f"{harness_session_id}-chapters",
+                    corpus=corpus,
                 )
                 HarnessDraftReviewer(self.harness).review(
                     ir,
                     session_id=f"{harness_session_id}-final-review",
+                    corpus=corpus,
                 )
             else:
                 self.section_generator.generate(ir)
+            coverage = source_coverage(corpus, ir)
+            save_coverage(coverage)
             markdown = self.section_generator.render_document(ir)
 
             ir_path = run_dir / "sap-ir.json"
@@ -178,11 +202,14 @@ class SAPGenerationPipeline:
                 docx_path=str(docx_path),
                 tfl_docx_path=str(tfl_docx_path),
                 validation_path=str(validation_path),
+                evidence_coverage_path=str(coverage_path),
                 report=report,
                 harness_session_id=harness_session_id if used_harness else None,
                 metadata={
                     "used_harness": used_harness,
                     "evidence_chunks": len(corpus.chunks),
+                    "source_coverage": coverage["documents"],
+                    "coverage_warnings": coverage["warnings"],
                     "open_clarifications": sum(
                         item.status.value == "open" for item in ir.clarifications
                     ),

@@ -82,7 +82,8 @@ def main() -> None:
         save_ir(ir, args.output)
         print(json.dumps({"ok": True, "output": str(args.output.resolve())}, ensure_ascii=False))
     elif args.command == "export":
-        SectionGenerator().generate(ir)
+        if not ir.generated_sections:
+            SectionGenerator().generate(ir)
         SAPDocxExporter().export(ir, args.output)
         print(json.dumps({"ok": True, "output": str(args.output.resolve())}, ensure_ascii=False))
     elif args.command == "export-tfl":

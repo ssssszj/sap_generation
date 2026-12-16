@@ -4,6 +4,7 @@
   "judge_model": "deepseek/deepseek-v4.1-flash",
   "api_base_url": "https://api.qnaigc.com",
   "max_output_tokens": 32768,
+  "dsh_reasoning_effort": "low",
   "temperature_policy": "provider_default_omitted",
   "input_char_limit": 60000,
   "legacy_base_url": "http://127.0.0.1:3100",

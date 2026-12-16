@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 
 from sapgen.domain.models import (
     SAPIR,
@@ -60,6 +61,58 @@ MULTI_ARM_CANDIDATES: dict[EndpointType, MethodCandidate] = {
         effect_measure="endpoint-specific descriptive summary",
         test_method="no formal hypothesis test unless prespecified after review",
         assumptions=(),
+    ),
+}
+
+
+MULTI_ARM_REPEATED_CANDIDATES: dict[EndpointType, MethodCandidate] = {
+    EndpointType.CONTINUOUS: MethodCandidate(
+        model=(
+            "mixed model for repeated measures with treatment, categorical visit, "
+            "treatment-by-visit interaction, baseline value, and within-participant covariance"
+        ),
+        effect_measure=(
+            "treatment difference in model-estimated means at each prespecified visit "
+            "with two-sided 95% confidence intervals"
+        ),
+        test_method="prespecified treatment contrast at the primary visit; two-sided test",
+        assumptions=(
+            "appropriate within-participant covariance",
+            "missing at random conditional on observed data",
+        ),
+    ),
+    EndpointType.BINARY: MethodCandidate(
+        model=(
+            "logistic generalized linear mixed model with treatment, categorical visit, "
+            "treatment-by-visit interaction, and participant-specific random intercept"
+        ),
+        effect_measure=(
+            "treatment odds ratio and response proportions at each prespecified visit "
+            "with two-sided 95% confidence intervals"
+        ),
+        test_method="prespecified treatment contrast at the primary visit; two-sided test",
+        assumptions=("correct logit link", "within-participant correlation"),
+    ),
+    EndpointType.COUNT: MethodCandidate(
+        model=(
+            "negative binomial mixed model with treatment, categorical visit, "
+            "treatment-by-visit interaction, participant random intercept, and exposure offset"
+        ),
+        effect_measure="treatment rate ratio at each visit with 95% confidence interval",
+        test_method="prespecified treatment contrast at the primary visit; two-sided test",
+        assumptions=(
+            "negative-binomial mean-variance relationship",
+            "within-participant correlation",
+        ),
+    ),
+    EndpointType.ORDINAL: MethodCandidate(
+        model=(
+            "cumulative-logit mixed model with treatment, categorical visit, "
+            "treatment-by-visit interaction, and participant random intercept"
+        ),
+        effect_measure="common treatment odds ratio at each visit with 95% confidence interval",
+        test_method="prespecified treatment contrast at the primary visit; two-sided test",
+        assumptions=("proportional odds", "within-participant correlation"),
     ),
 }
 
@@ -127,6 +180,36 @@ SINGLE_ARM_REPEATED_CANDIDATES: dict[EndpointType, MethodCandidate] = {
 }
 
 
+SINGLE_ARM_DESCRIPTIVE_CANDIDATES: dict[EndpointType, MethodCandidate] = {
+    EndpointType.CONTINUOUS: MethodCandidate(
+        model="single-cohort descriptive summary at each scheduled analysis visit",
+        effect_measure="mean and standard deviation with a 95% confidence interval for the mean",
+        test_method="descriptive estimation; no between-group hypothesis test",
+        assumptions=(),
+    ),
+    EndpointType.BINARY: MethodCandidate(
+        model="single-cohort response proportion at each scheduled analysis visit",
+        effect_measure="number and proportion with an exact binomial 95% confidence interval",
+        test_method="descriptive estimation; no between-group hypothesis test",
+        assumptions=("independent participants",),
+    ),
+    EndpointType.TIME_TO_EVENT: SINGLE_ARM_REPEATED_CANDIDATES[EndpointType.TIME_TO_EVENT],
+    EndpointType.COUNT: MethodCandidate(
+        model="single-cohort event-count and exposure summary",
+        effect_measure="event count and crude rate per protocol-defined exposure unit",
+        test_method="descriptive estimation; no between-group hypothesis test",
+        assumptions=("consistent exposure definition",),
+    ),
+    EndpointType.ORDINAL: MethodCandidate(
+        model="single-cohort ordered-category frequency summary",
+        effect_measure="number and proportion in each ordered category",
+        test_method="descriptive estimation; no between-group hypothesis test",
+        assumptions=(),
+    ),
+    EndpointType.OTHER: SINGLE_ARM_REPEATED_CANDIDATES[EndpointType.OTHER],
+}
+
+
 def is_single_arm(ir: SAPIR) -> bool:
     """Return true only when extraction supports a within-cohort interpretation."""
 
@@ -167,21 +250,80 @@ def is_single_arm(ir: SAPIR) -> bool:
 
 
 def has_repeated_measurements(ir: SAPIR, endpoint: Endpoint) -> bool:
+    """Detect a repeated endpoint, rather than a longitudinal study alone."""
+
+    timepoint = (endpoint.timepoint or "").lower()
+    fields = tuple(
+        value.lower() for value in (endpoint.timepoint, endpoint.definition, endpoint.derivation)
+        if value
+    )
+    explicit = (
+        "daily", "weekly", "monthly", "repeated", "longitudinal", "each visit",
+        "each follow-up", "each scheduled follow-up", "each assessment",
+        "each scheduled assessment", "multiple visits", "all visits",
+        "at visits", "throughout treatment", "ecological momentary assessment",
+        "random prompts", "每周", "每月", "每天", "多次访视",
+    )
+    if any(term in timepoint for term in explicit):
+        return True
+
+    def visit_count(value: str) -> int:
+        # A parenthetical day/week/month is often a second label for one visit.
+        aliases = re.sub(
+            r"\b(?:week|month|day)\s*-?\d+\s*\(\s*(?:week|month|day)\s*-?\d+\s*\)",
+            " visit_alias ",
+            value,
+        )
+        tokens = set(re.findall(
+            r"\b(?:week|month|day)\s*-?\d+\b|\b\d+\s*(?:weeks|months|days)\b",
+            aliases,
+        ))
+        return len(tokens) + aliases.count("visit_alias")
+
+    named_change = any(
+        term in f"{endpoint.name} {endpoint.definition}".lower()
+        for term in ("change from baseline", "change in", "difference from baseline", "基线变化")
+    )
+    if visit_count(timepoint) == 1:
+        if "baseline" not in timepoint and "基线" not in timepoint:
+            return False
+        if named_change:
+            return False
+    if any(term in field for field in fields for term in explicit):
+        return True
+    for field in fields:
+        if visit_count(field) >= 2:
+            return True
+        if field == timepoint and visit_count(field) and (
+            "baseline" in field or "基线" in field
+        ) and re.search(r"[,，;；]|\band\b|\bto\b|至|、", field):
+            return True
+        if ("baseline" in field or "基线" in field) and any(
+            term in field
+            for term in ("follow-up assessments", "follow-up visits", "post-baseline visits", "随访访视")
+        ):
+            return True
+    return False
+
+
+def has_baseline_measurement(endpoint: Endpoint) -> bool:
+    """Require an endpoint-level baseline before proposing baseline adjustment."""
+
     text = " ".join(
-        [
-            ir.study.design or "",
-            endpoint.timepoint or "",
-            endpoint.definition,
-            endpoint.derivation or "",
-        ]
+        value for value in (endpoint.timepoint, endpoint.definition, endpoint.derivation) if value
     ).lower()
-    has_baseline = "baseline" in text or "基线" in text
-    followup_terms = ("follow-up", "follow up", "post-baseline", "week", "month", "随访")
-    multiple_time_terms = (" and ", ",", "multiple", "repeated", "2 weeks", "3 months")
-    return (
-        has_baseline
-        and any(term in text for term in followup_terms)
-        and any(term in text for term in multiple_time_terms)
+    if re.search(r"\b(?:no|without|unavailable) baseline\b", text):
+        return False
+    return "baseline" in text or "基线" in text
+
+
+def has_exposure_denominator(endpoint: Endpoint) -> bool:
+    text = " ".join(
+        value for value in (endpoint.name, endpoint.definition, endpoint.derivation) if value
+    ).lower()
+    return any(
+        term in text
+        for term in ("person-time", "person-years", "patient-years", "exposure time", "per year")
     )
 
 
@@ -194,6 +336,7 @@ class AnalysisDesignModule:
         self._ensure_primary_estimands(ir)
         endpoints = {endpoint.id: endpoint for endpoint in ir.endpoints}
         estimands = {estimand.id: estimand for estimand in ir.estimands}
+        self._complete_missing_summaries(ir, endpoints)
         self._repair_inferred_roles(ir, estimands, endpoints)
         population_id = self._default_population(ir)
         for estimand in ir.estimands:
@@ -203,6 +346,17 @@ class AnalysisDesignModule:
             expected_role = (
                 AnalysisRole.PRIMARY if endpoint.priority == "primary" else AnalysisRole.SUPPORTIVE
             )
+            candidate = self._candidate(ir, endpoint)
+            if expected_role == AnalysisRole.SUPPORTIVE:
+                candidate = MethodCandidate(
+                    model=candidate.model,
+                    effect_measure=candidate.effect_measure,
+                    test_method=(
+                        "supportive estimation; no formal secondary hypothesis test "
+                        "unless prespecified"
+                    ),
+                    assumptions=candidate.assumptions,
+                )
             existing = next(
                 (
                     method
@@ -212,10 +366,10 @@ class AnalysisDesignModule:
                 None,
             )
             if existing is not None:
-                self._complete_placeholder_method(existing, self._candidate(ir, endpoint), endpoint)
+                self._repair_inferred_incompatible_method(ir, existing, candidate, endpoint)
+                self._complete_placeholder_method(ir, existing, candidate, endpoint)
                 continue
             if population_id is not None:
-                candidate = self._candidate(ir, endpoint)
                 method = AnalysisMethodSpec(
                     id=f"analysis-proposed-{estimand.id}",
                     estimand_id=estimand.id,
@@ -225,7 +379,7 @@ class AnalysisDesignModule:
                     model=candidate.model,
                     effect_measure=candidate.effect_measure,
                     test_method=candidate.test_method,
-                    covariates=self._candidate_covariates(candidate, endpoint),
+                    covariates=self._candidate_covariates(ir, candidate, endpoint),
                     assumptions=list(candidate.assumptions),
                     rationale=(
                         "Executable design-aware fallback selected from arm structure, endpoint "
@@ -253,7 +407,7 @@ class AnalysisDesignModule:
 
     @staticmethod
     def _ensure_analysis_population(ir: SAPIR) -> None:
-        if ir.analysis_populations or not ir.endpoints:
+        if not ir.endpoints:
             return
         randomization = (ir.study.randomization or "").lower()
         randomized = any(
@@ -264,19 +418,66 @@ class AnalysisDesignModule:
         )
         definition = (
             "All randomized participants, analyzed according to randomized treatment assignment, "
-            "regardless of adherence or treatment discontinuation."
-            if randomized or len(ir.study.treatment_arms) > 1
+            "including participants who discontinue, switch treatment, or have no observed primary "
+            "endpoint. Missing outcomes remain in the denominator and follow the missing-data plan."
+            if randomized
             else (
                 "All enrolled eligible participants, retained in the analysis regardless of "
-                "intervention completion."
+                "intervention completion. Missing outcomes remain in the denominator and follow "
+                "the missing-data plan."
             )
         )
+        preferred = next(
+            (
+                item for item in ir.analysis_populations
+                if AnalysisDesignModule._is_full_analysis_population(item)
+            ),
+            None,
+        )
+        if preferred is not None:
+            if (
+                preferred.provenance.status in {EvidenceStatus.INFERRED, EvidenceStatus.MISSING}
+                and AnalysisDesignModule._is_missing(preferred.definition)
+            ):
+                preferred.definition = definition
+                preferred.denominator_rule = (
+                    "All randomized participants by assigned group."
+                    if randomized else "All enrolled eligible participants."
+                )
+                preferred.provenance = Provenance(
+                    status=EvidenceStatus.INFERRED,
+                    evidence=list(preferred.provenance.evidence),
+                    note=(
+                        "The source did not define this analysis set. This executable membership "
+                        "and denominator rule is a system proposal requiring confirmation."
+                    ),
+                )
+                add_clarification(
+                    ir,
+                    item_id=f"confirm-population-{preferred.id}",
+                    module="analysis_design",
+                    question=(
+                        f"请确认分析人群 {preferred.id} 的入组、退出或转换治疗后的归组规则，"
+                        "以及缺失结局在分母中的处理。"
+                    ),
+                    paths=["analysis_populations"],
+                )
+            return
+        if any(
+            not AnalysisDesignModule._is_safety_population(item)
+            and not AnalysisDesignModule._is_missing(item.definition)
+            for item in ir.analysis_populations
+        ):
+            return
         ir.analysis_populations.append(
             AnalysisPopulation(
                 id="FAS-PROPOSED",
                 name="Proposed Full Analysis Set",
                 definition=definition,
-                denominator_rule="All participants meeting the proposed membership rule.",
+                denominator_rule=(
+                    "All randomized participants by assigned group."
+                    if randomized else "All enrolled eligible participants."
+                ),
                 provenance=Provenance(
                     status=EvidenceStatus.INFERRED,
                     note="System-proposed analysis population; confirmation required.",
@@ -298,12 +499,16 @@ class AnalysisDesignModule:
             else (ir.study.treatment_arms[0] if ir.study.treatment_arms else "Study intervention")
         )
         for endpoint in ir.endpoints:
-            if endpoint.priority != "primary" or endpoint.id in existing:
+            if endpoint.priority not in {"primary", "secondary"} or endpoint.id in existing:
                 continue
             ir.estimands.append(
                 Estimand(
                     id=f"estimand-proposed-{endpoint.id}",
-                    objective=f"Estimate the treatment effect for {endpoint.name}",
+                    objective=(
+                        f"Estimate the treatment effect for {endpoint.name}"
+                        if endpoint.priority == "primary"
+                        else f"Describe the supportive treatment result for {endpoint.name}"
+                    ),
                     population=population_name,
                     variable=endpoint.definition,
                     treatment_condition=treatment,
@@ -314,6 +519,46 @@ class AnalysisDesignModule:
                         note="System-proposed estimand frame; confirmation required.",
                     ),
                 )
+            )
+
+    @classmethod
+    def _complete_missing_summaries(
+        cls, ir: SAPIR, endpoints: dict[str, Endpoint]
+    ) -> None:
+        for estimand in ir.estimands:
+            endpoint = endpoints.get(estimand.endpoint_id)
+            if endpoint is None or not cls._is_missing(estimand.population_summary):
+                continue
+            if estimand.provenance.status == EvidenceStatus.USER_CONFIRMED:
+                continue
+            method = next(
+                (
+                    item for item in ir.analysis_methods
+                    if item.estimand_id == estimand.id
+                    and not cls._is_missing(item.effect_measure)
+                ),
+                None,
+            )
+            estimand.population_summary = (
+                method.effect_measure if method is not None
+                else cls._candidate(ir, endpoint).effect_measure
+            )
+            estimand.provenance = Provenance(
+                status=EvidenceStatus.INFERRED,
+                evidence=list(estimand.provenance.evidence),
+                note=(
+                    "Source-supported estimand attributes were retained. The population-level "
+                    "summary is a method-compatible proposal requiring confirmation."
+                ),
+            )
+            add_clarification(
+                ir,
+                item_id=f"confirm-estimand-summary-{estimand.id}",
+                module="analysis_design",
+                question=(
+                    f"请确认估计目标 {estimand.id} 的总体汇总量是否与所选分析方法和临床问题一致。"
+                ),
+                paths=["estimands"],
             )
 
     @staticmethod
@@ -377,8 +622,86 @@ class AnalysisDesignModule:
         )
 
     @classmethod
+    def _repair_inferred_incompatible_method(
+        cls,
+        ir: SAPIR,
+        method: AnalysisMethodSpec,
+        candidate: MethodCandidate,
+        endpoint: Endpoint,
+    ) -> bool:
+        """Replace an unsupported model guess when the endpoint design contradicts it."""
+        if method.provenance.status not in {EvidenceStatus.INFERRED, EvidenceStatus.MISSING}:
+            return False
+        if cls._method_named_in_evidence(method):
+            return False
+        model = (method.model or "").lower()
+        repeated = has_repeated_measurements(ir, endpoint)
+        longitudinal = any(
+            term in model
+            for term in (
+                "mixed model", "mixed-effects", "mixed effects", "multilevel",
+                "generalized estimating", "gee", "repeated measures", "longitudinal",
+            )
+        )
+        needs_longitudinal = (
+            repeated
+            and endpoint.endpoint_type in MULTI_ARM_REPEATED_CANDIDATES
+            and not longitudinal
+            and not is_single_arm(ir)
+        )
+        needs_stratified_binary = (
+            endpoint.priority == "primary"
+            and endpoint.endpoint_type == EndpointType.BINARY
+            and "Cochran-Mantel-Haenszel" in candidate.model
+            and "cochran-mantel-haenszel" not in model
+            and "cmh" not in model
+        )
+        if not (needs_longitudinal or needs_stratified_binary):
+            return False
+        method.model = candidate.model
+        method.effect_measure = candidate.effect_measure
+        method.test_method = candidate.test_method
+        method.assumptions = list(candidate.assumptions)
+        candidate_covariates = cls._candidate_covariates(ir, candidate, endpoint)
+        method.covariates = list(dict.fromkeys([*method.covariates, *candidate_covariates]))
+        method.rationale = (
+            "Design-compatibility repair of an inferred, source-unsupported model: "
+            "the endpoint's repeated assessments or protocol-stated randomization strata "
+            "require a corresponding analysis structure. Confirm this proposal before use."
+        )
+        method.provenance = Provenance(
+            status=EvidenceStatus.INFERRED,
+            evidence=list(method.provenance.evidence),
+            note="Design-compatible analysis proposal; source-stated decisions remain unchanged.",
+        )
+        add_clarification(
+            ir,
+            item_id=f"confirm-design-compatible-method-{method.id}",
+            module="analysis_design",
+            question=(
+                f"请确认分析方法 {method.id} 对结局 {endpoint.id} 的重复测量或随机分层"
+                "处理、效应量及检验规则。"
+            ),
+            paths=["analysis_methods", "endpoints"],
+        )
+        return True
+
+    @staticmethod
+    def _method_named_in_evidence(method: AnalysisMethodSpec) -> bool:
+        named_method = re.compile(
+            r"\b(?:ancova|analysis of covariance|logistic regression|"
+            r"mantel.{0,4}haenszel|\bcmh\b|fisher(?:'s)? exact|"
+            r"mixed[ -]effects?|mixed model|generalized estimating|"
+            r"cox(?: regression)?|proportional hazards|kaplan[ -]meier|"
+            r"paired t[ -]?test|negative binomial|decision guideline)\b",
+            re.IGNORECASE,
+        )
+        return any(named_method.search(item.quote) for item in method.provenance.evidence)
+
+    @classmethod
     def _complete_placeholder_method(
         cls,
+        ir: SAPIR,
         method: AnalysisMethodSpec,
         candidate: MethodCandidate,
         endpoint: Endpoint,
@@ -393,11 +716,20 @@ class AnalysisDesignModule:
         if cls._is_missing(method.test_method):
             method.test_method = candidate.test_method
             changed = True
-        if not method.assumptions or all(cls._is_missing(item) for item in method.assumptions):
+        may_complete_empty = method.provenance.status in {
+            EvidenceStatus.INFERRED, EvidenceStatus.MISSING
+        }
+        if (may_complete_empty and not method.assumptions) or (
+            method.assumptions and all(cls._is_missing(item) for item in method.assumptions)
+        ):
             method.assumptions = list(candidate.assumptions)
             changed = True
-        if not method.covariates or all(cls._is_missing(item) for item in method.covariates):
-            method.covariates = cls._candidate_covariates(candidate, endpoint)
+        if (
+            (may_complete_empty and not method.covariates)
+            or (method.covariates and all(cls._is_missing(item) for item in method.covariates))
+        ):
+            method.covariates = cls._candidate_covariates(ir, candidate, endpoint)
+            changed = True
         if changed:
             method.rationale = (
                 "The protocol did not specify an analysis. This design-aware proposal uses the "
@@ -406,7 +738,11 @@ class AnalysisDesignModule:
             )
             method.provenance = Provenance(
                 status=EvidenceStatus.INFERRED,
-                note="Placeholder completed by design-aware deterministic rules.",
+                evidence=list(method.provenance.evidence),
+                note=(
+                    "Source-specified method fields were retained; missing components were "
+                    "completed by design-aware proposals requiring confirmation."
+                ),
             )
         return changed
 
@@ -429,34 +765,152 @@ class AnalysisDesignModule:
 
     @staticmethod
     def _candidate(ir: SAPIR, endpoint: Endpoint) -> MethodCandidate:
-        if is_single_arm(ir) and has_repeated_measurements(ir, endpoint):
-            return SINGLE_ARM_REPEATED_CANDIDATES[endpoint.endpoint_type]
-        return MULTI_ARM_CANDIDATES[endpoint.endpoint_type]
+        baseline = has_baseline_measurement(endpoint)
+        exposure = has_exposure_denominator(endpoint)
+        if is_single_arm(ir):
+            if has_repeated_measurements(ir, endpoint):
+                candidate = SINGLE_ARM_REPEATED_CANDIDATES[endpoint.endpoint_type]
+                if endpoint.endpoint_type == EndpointType.CONTINUOUS and not baseline:
+                    return replace(
+                        candidate,
+                        effect_measure="estimated mean at each visit with two-sided 95% confidence intervals",
+                        test_method="two-sided Wald tests of prespecified follow-up time contrasts",
+                    )
+                if endpoint.endpoint_type == EndpointType.COUNT and not exposure:
+                    return replace(
+                        candidate,
+                        assumptions=tuple(
+                            item for item in candidate.assumptions if "exposure offset" not in item
+                        ),
+                    )
+                return candidate
+            candidate = SINGLE_ARM_DESCRIPTIVE_CANDIDATES[endpoint.endpoint_type]
+            if endpoint.endpoint_type == EndpointType.COUNT and not exposure:
+                return replace(
+                    candidate,
+                    model="single-cohort participant-level count summary",
+                    effect_measure="mean count and participant-level count distribution",
+                    assumptions=(),
+                )
+            return candidate
+        if has_repeated_measurements(ir, endpoint):
+            repeated = MULTI_ARM_REPEATED_CANDIDATES.get(endpoint.endpoint_type)
+            if repeated is not None:
+                if endpoint.endpoint_type == EndpointType.CONTINUOUS and not baseline:
+                    return replace(
+                        repeated,
+                        model=repeated.model.replace("baseline value, and ", ""),
+                    )
+                if endpoint.endpoint_type == EndpointType.COUNT and not exposure:
+                    return replace(
+                        repeated,
+                        model=repeated.model.replace(", and exposure offset", ""),
+                    )
+                return repeated
+        if (
+            endpoint.priority == "primary"
+            and endpoint.endpoint_type == EndpointType.BINARY
+            and ir.randomization_plan is not None
+            and ir.randomization_plan.stratification_factors
+        ):
+            return MethodCandidate(
+                model=(
+                    "Cochran-Mantel-Haenszel analysis stratified by the protocol-stated "
+                    "randomization factors for each prespecified treatment contrast"
+                ),
+                effect_measure=(
+                    "stratum-adjusted common odds ratio and arm response proportions "
+                    "with two-sided 95% confidence intervals"
+                ),
+                test_method=(
+                    "two-sided stratified Cochran-Mantel-Haenszel test at alpha 0.05 "
+                    "for each prespecified contrast; account for multiple contrasts separately"
+                ),
+                assumptions=("adequate stratum-specific counts", "consistent effect across strata"),
+            )
+        candidate = MULTI_ARM_CANDIDATES[endpoint.endpoint_type]
+        if endpoint.endpoint_type == EndpointType.CONTINUOUS and not baseline:
+            return replace(
+                candidate,
+                model="linear regression with treatment as a fixed effect",
+                effect_measure="treatment mean difference with two-sided 95% confidence interval",
+            )
+        if endpoint.endpoint_type == EndpointType.COUNT and not exposure:
+            return replace(
+                candidate,
+                model="negative binomial regression with treatment as a fixed effect",
+            )
+        if (
+            endpoint.endpoint_type == EndpointType.TIME_TO_EVENT
+            and not (ir.randomization_plan and ir.randomization_plan.stratification_factors)
+        ):
+            return replace(candidate, test_method="two-sided log-rank test at alpha 0.05")
+        return candidate
 
     @staticmethod
     def _default_population(ir: SAPIR) -> str | None:
         preferred = ("full analysis", "intent-to-treat", "itt", "fas", "eligible")
-        for population in ir.analysis_populations:
+        efficacy = [
+            item for item in ir.analysis_populations
+            if not AnalysisDesignModule._is_safety_population(item)
+        ]
+        for population in efficacy:
             value = f"{population.id} {population.name}".lower()
             if any(term in value for term in preferred):
                 return population.id
-        return ir.analysis_populations[0].id if ir.analysis_populations else None
+        return efficacy[0].id if efficacy else None
 
     @staticmethod
-    def _candidate_covariates(candidate: MethodCandidate, endpoint: Endpoint) -> list[str]:
-        if endpoint.endpoint_type == EndpointType.CONTINUOUS and "ANCOVA" in candidate.model:
-            return ["baseline value of the endpoint"]
-        return []
+    def _is_safety_population(population: AnalysisPopulation) -> bool:
+        value = f"{population.id} {population.name}".lower()
+        return any(term in value for term in ("safety", "saf", "安全"))
+
+    @staticmethod
+    def _is_full_analysis_population(population: AnalysisPopulation) -> bool:
+        value = f"{population.id} {population.name}".lower()
+        return any(
+            term in value
+            for term in ("full analysis", "intent-to-treat", "intention-to-treat", "itt", "fas")
+        )
+
+    @staticmethod
+    def _candidate_covariates(
+        ir: SAPIR, candidate: MethodCandidate, endpoint: Endpoint
+    ) -> list[str]:
+        if "Cochran-Mantel-Haenszel" in candidate.model:
+            return list(ir.randomization_plan.stratification_factors) if ir.randomization_plan else []
+        covariates = []
+        if endpoint.endpoint_type == EndpointType.CONTINUOUS and (
+            "ANCOVA" in candidate.model or "baseline value" in candidate.model
+        ):
+            covariates.append("baseline value of the endpoint")
+        if not is_single_arm(ir) and ir.randomization_plan is not None:
+            covariates.extend(ir.randomization_plan.stratification_factors)
+        if re.search(
+            r"\bmulti[ -]?cent(?:er|re)\b|\bmultiple sites\b",
+            ir.study.design or "",
+            re.IGNORECASE,
+        ):
+            covariates.append("study site")
+        return list(dict.fromkeys(covariates))
 
     @staticmethod
     def _is_missing(value: str | None) -> bool:
         if not value:
             return True
         normalized = value.strip().lower().rstrip(".;:")
-        return normalized in {
-            "待确认",
-            "tbd",
-            "not specified",
-            "not specified in the protocol",
-            "unresolved",
-        }
+        return normalized in {"待确认", "tbd", "tbc", "unresolved", "unknown", "未说明"} or bool(
+            re.match(r"^missing(?:\s*[-:;]|$)", normalized)
+        ) or any(
+            normalized.startswith(prefix)
+            for prefix in (
+                "not specified",
+                "not stated",
+                "not supplied",
+                "not provided",
+                "not defined",
+                "not described",
+                "requires confirmation",
+                "pending confirmation",
+            )
+        )

@@ -14,6 +14,8 @@ from docx import Document
 from fastapi import APIRouter, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from sapgen.domain.models import SAPTable
+from sapgen.exporters.docx_exporter import add_word_table, iter_word_blocks
 from sapgen.pipeline import SAPGenerationPipeline
 from sapgen.storage import ProjectStore
 
@@ -69,7 +71,10 @@ def _ndjson(event: dict[str, Any]) -> bytes:
 
 def _markdown_docx(markdown: str) -> bytes:
     document = Document()
-    for line in markdown.splitlines():
+    for line in iter_word_blocks(markdown):
+        if isinstance(line, SAPTable):
+            add_word_table(document, line)
+            continue
         heading = re.match(r"^(#{1,6})\s+(.+)", line)
         if heading:
             document.add_heading(heading.group(2), level=min(len(heading.group(1)), 4))

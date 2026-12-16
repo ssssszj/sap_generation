@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from itertools import pairwise
 from pathlib import Path
 
 from docx import Document
@@ -10,7 +12,10 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
-from sapgen.domain.models import SAPIR, TFLSpec
+from sapgen.domain.models import SAPIR, SAPTable, TFLSpec
+
+_TABLE_TOKENS = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)|\\[\\|]|\|")
+_CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _set_cell_shading(cell, fill: str) -> None:
@@ -88,9 +93,98 @@ def _configure_document(document: Document) -> None:
         style.font.color.rgb = RGBColor(0, 0, 0)
 
 
-def _add_markdown(document: Document, markdown: str) -> None:
-    for raw_line in markdown.splitlines():
-        line = raw_line.rstrip()
+def _split_markdown_row(line: str) -> list[str]:
+    line = line.strip()
+    separators = [match.start() for match in _TABLE_TOKENS.finditer(line) if match[0] == "|"]
+    if not separators:
+        return []
+    cells = [line[start + 1 : end].strip() for start, end in pairwise([-1, *separators, len(line)])]
+    start = int(separators[0] == 0)
+    end = len(cells) - int(separators[-1] == len(line) - 1)
+    return cells[start:end]
+
+
+def _read_markdown_table(lines: list[str], start: int) -> tuple[SAPTable | None, int]:
+    headers = _split_markdown_row(lines[start])
+    separators = _split_markdown_row(lines[start + 1])
+    if (
+        not headers
+        or len(headers) != len(separators)
+        or not all(re.fullmatch(r":?-+:?", cell) for cell in separators)
+    ):
+        return None, start
+
+    def plain_cell(text: str) -> str:
+        text = re.sub(r"\\([\\|])", r"\1", text)
+        return re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+
+    width = len(headers)
+    rows = []
+    index = start + 2
+    while index < len(lines) and (cells := _split_markdown_row(lines[index])):
+        if len(cells) > width:
+            cells = [*cells[: width - 1], " | ".join(cells[width - 1 :])]
+        rows.append([plain_cell(cell) for cell in cells] + [""] * (width - len(cells)))
+        index += 1
+    return SAPTable(headers=[plain_cell(cell) for cell in headers], rows=rows), index
+
+
+def iter_word_blocks(
+    markdown: str, tables_by_line: dict[int, SAPTable] | None = None
+) -> Iterator[str | SAPTable]:
+    """Yield saved DSH tables directly, with Markdown support for existing documents."""
+    lines = markdown.splitlines()
+    index = 0
+    fence = ""
+    while index < len(lines):
+        line = lines[index].rstrip()
+        match = _CODE_FENCE.match(line)
+        if match:
+            marker, suffix = match.groups()
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not suffix:
+                fence = ""
+        elif not fence and "|" in line and index + 1 < len(lines):
+            table = tables_by_line.get(index) if tables_by_line else None
+            if table is not None:
+                table_lines = table.markdown_lines()
+                end = index + len(table_lines)
+                if lines[index:end] == table_lines:
+                    yield table
+                    index = end
+                    continue
+            table, end = _read_markdown_table(lines, index)
+            if table is not None:
+                yield table
+                index = end
+                continue
+        yield line
+        index += 1
+
+
+def add_word_table(document: Document, content: SAPTable) -> None:
+    values = [content.headers, *content.rows]
+    table = document.add_table(rows=len(values), cols=len(content.headers))
+    table.style = "Table Grid"
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    for index, (row, row_values) in enumerate(zip(table.rows, values, strict=True)):
+        for cell, text in zip(row.cells, row_values, strict=True):
+            cell.text = text.strip()
+            paragraph = cell.paragraphs[0]
+            paragraph.paragraph_format.space_after = Pt(3)
+            if index == 0:
+                paragraph.paragraph_format.keep_with_next = True
+    _format_table(table)
+
+
+def _add_markdown(
+    document: Document, markdown: str, tables_by_line: dict[int, SAPTable] | None = None
+) -> None:
+    for line in iter_word_blocks(markdown, tables_by_line):
+        if isinstance(line, SAPTable):
+            add_word_table(document, line)
+            continue
         if not line:
             continue
         if line.startswith("## "):
@@ -123,7 +217,7 @@ class SAPDocxExporter:
         document.add_paragraph(f"Study identifier: {ir.study.study_id}")
         for section in ir.generated_sections:
             document.add_heading(section.title, level=1)
-            _add_markdown(document, section.body_markdown)
+            _add_markdown(document, section.body_markdown, section.tables_by_line)
         document.save(output_path)
         return output_path
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
@@ -104,7 +105,7 @@ class DeepSeekHarnessAdapter:
         harness = self._start()
         schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
         last_error: HarnessResponseError | None = None
-        for attempt in range(2):
+        for attempt in range(3):
             retry_instruction = (
                 "A previous response was not valid complete JSON. Re-create it from the task input; "
                 "use short field values, escape every quote and control character inside strings, "
@@ -123,13 +124,18 @@ class DeepSeekHarnessAdapter:
                 f"JSON Schema:\n{schema_text}\n\n"
                 f"Task input:\n{user_prompt}"
             )
-            attempt_session_id = session_id if attempt == 0 else f"{session_id}-json-retry"
+            attempt_session_id = (
+                session_id if attempt == 0 else f"{session_id}-json-retry-{attempt}"
+            )
             self.call_count += 1
             result = harness.run(prompt, session_id=attempt_session_id)
             if result.finish_reason not in {None, "completed"}:
                 last_error = HarnessResponseError(
-                    f"DeepSeek Harness ended with {result.finish_reason}: {result.final_response}"
+                    f"DeepSeek Harness ended with {result.finish_reason}: "
+                    f"{result.final_response or '<empty final response>'}"
                 )
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
                 continue
             try:
                 return self._parse_json(result.final_response)

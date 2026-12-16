@@ -36,23 +36,7 @@ class DirectLLMNativeAdapter:
     def generate(
         self, protocol_text: str, _protocol_path: Path, _crf_path: Path
     ) -> GenerationOutcome:
-        prompt = (
-            "Using only the protocol below, write a complete, standalone Statistical Analysis Plan "
-            "suitable for review and implementation. Do not discuss the task or the prompt. Do not "
-            "claim that the protocol specifies information it does not contain; clearly mark "
-            "unresolved information that requires confirmation.\n\n"
-            "CRF status: no study-specific CRF was supplied for this protocol-only benchmark.\n\n"
-            f"PROTOCOL\n{protocol_text}"
-        )
-        result = self.client.complete(
-            [
-                {
-                    "role": "system",
-                    "content": "You are a senior clinical-trial statistician.",
-                },
-                {"role": "user", "content": prompt},
-            ]
-        )
+        result = self.client.complete(native_sap_messages(protocol_text))
         return GenerationOutcome(
             method=self.method,
             text=result.text,
@@ -62,6 +46,22 @@ class DirectLLMNativeAdapter:
             usage=result.usage,
             metadata={"finish_reason": result.finish_reason},
         )
+
+
+def native_sap_messages(protocol_text: str) -> list[dict[str, str]]:
+    """The fixed prompt used by all one-shot native-model benchmark arms."""
+    prompt = (
+            "Using only the protocol below, write a complete, standalone Statistical Analysis Plan "
+            "suitable for review and implementation. Do not discuss the task or the prompt. Do not "
+            "claim that the protocol specifies information it does not contain; clearly mark "
+            "unresolved information that requires confirmation.\n\n"
+            "CRF status: no study-specific CRF was supplied for this protocol-only benchmark.\n\n"
+            f"PROTOCOL\n{protocol_text}"
+    )
+    return [
+        {"role": "system", "content": "You are a senior clinical-trial statistician."},
+        {"role": "user", "content": prompt},
+    ]
 
 
 class LegacyHTTPAdapter:
@@ -171,6 +171,7 @@ class DSHSAPAdapter:
         base_url: str,
         model: str,
         max_tokens: int,
+        reasoning_effort: str | None = None,
         node_executable: Path | None,
         dsh_js: Path | None,
     ) -> None:
@@ -182,6 +183,7 @@ class DSHSAPAdapter:
                 cwd=experiment_root,
                 provider="deepseek-official",
                 model=model,
+                reasoning_effort=reasoning_effort,
                 max_tokens=max_tokens,
                 profile="sdk",
                 base_url=base_url,

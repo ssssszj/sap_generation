@@ -3,6 +3,7 @@
 !.env.example
 .venv/
 .runtime/
+/output/
 .pytest_cache/
 .pytest-*/
 .ruff_cache/
@@ -33,6 +34,7 @@ benchmark/experiment/logs/
 benchmark/experiment/*-report.json
 benchmark/experiment/*-scores.csv
 benchmark/experiment/dsh-only-state.json
+benchmark/experiment/native-current.json
 benchmark/experiment/scores.csv
 benchmark/experiment/summary.json
 benchmark/experiment/score-report.md

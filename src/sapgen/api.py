@@ -154,6 +154,7 @@ def create_app(
         allowed = {
             "sap-ir.json": "ir_path",
             "validation-report.json": "validation_path",
+            "evidence-coverage.json": "evidence_coverage_path",
             "sap-draft.md": "draft_markdown_path",
             "sap-draft.docx": "docx_path",
             "tfl-shells.docx": "tfl_docx_path",
@@ -167,6 +168,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="Run not found") from exc
         if not run["result"]:
             raise HTTPException(status_code=409, detail="Run has no completed artifacts")
+        if not run["result"].get(field):
+            raise HTTPException(status_code=404, detail="Artifact not found")
         path = Path(run["result"][field]).resolve()
         expected_root = (config.data_dir / run["project_id"] / "runs" / run_id).resolve()
         if expected_root not in path.parents or not path.exists():

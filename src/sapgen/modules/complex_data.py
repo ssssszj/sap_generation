@@ -41,8 +41,17 @@ class ComplexDataModule:
                 term in endpoint_text for term in ("death", "mortality", "survival")
             ):
                 events = tuple(event for event in DEFAULT_EVENTS if "death" not in event)
-            self._enrich_events(ir, estimand.id, events)
-            missing_plan = self._enrich_missing_data(ir, estimand.id, endpoint)
+            self._enrich_events(ir, estimand.id, events, endpoint)
+            primary_method = next(
+                (
+                    method for method in ir.analysis_methods
+                    if method.estimand_id == estimand.id and method.role == AnalysisRole.PRIMARY
+                ),
+                None,
+            )
+            missing_plan = self._enrich_missing_data(
+                ir, estimand.id, endpoint, primary_method
+            )
             self._bind_missing_strategy(ir, estimand.id, missing_plan)
             self._add_sensitivity_method(ir, estimand.id, missing_plan)
             self._sync_estimand_strategies(ir, estimand.id)
@@ -54,12 +63,13 @@ class ComplexDataModule:
         ir: SAPIR,
         estimand_id: str,
         proposed_events: tuple[str, ...],
+        endpoint: Endpoint,
     ) -> None:
         plans = [item for item in ir.intercurrent_events if item.estimand_id == estimand_id]
         existing_kinds = {self._event_kind(item.event) for item in plans}
         for plan in plans:
             if plan.strategy == IntercurrentEventStrategy.UNRESOLVED:
-                self._apply_event_proposal(plan)
+                self._apply_event_proposal(plan, endpoint)
                 self._add_event_clarification(ir, plan)
 
         for event_index, event in enumerate(proposed_events, start=1):
@@ -74,15 +84,26 @@ class ComplexDataModule:
                 operational_rule="",
                 provenance=Provenance(status=EvidenceStatus.MISSING),
             )
-            self._apply_event_proposal(plan)
+            self._apply_event_proposal(plan, endpoint)
             ir.intercurrent_events.append(plan)
             self._add_event_clarification(ir, plan)
             existing_kinds.add(kind)
 
     @staticmethod
-    def _apply_event_proposal(plan: IntercurrentEventPlan) -> None:
+    def _apply_event_proposal(plan: IntercurrentEventPlan, endpoint: Endpoint) -> None:
         kind = ComplexDataModule._event_kind(plan.event)
-        if kind == "death":
+        binary_response = ComplexDataModule._binary_response_endpoint(endpoint)
+        if kind == "death" and binary_response:
+            plan.strategy = IntercurrentEventStrategy.COMPOSITE
+            plan.operational_rule = (
+                "Death before the response assessment is classified as non-response; retain "
+                "the randomized participant in the primary analysis denominator."
+            )
+            plan.rationale = (
+                "A response cannot be observed after death; defining death as non-response "
+                "keeps the binary outcome and primary denominator operationally consistent."
+            )
+        elif kind == "death":
             plan.strategy = IntercurrentEventStrategy.HYPOTHETICAL
             plan.operational_rule = (
                 "Post-death endpoint values are not imputed in the primary analysis. Estimate "
@@ -142,6 +163,7 @@ class ComplexDataModule:
         ir: SAPIR,
         estimand_id: str,
         endpoint: Endpoint,
+        primary_method: AnalysisMethodSpec | None,
     ) -> MissingDataPlan:
         plans = [item for item in ir.missing_data if item.estimand_id == estimand_id]
         if plans:
@@ -159,10 +181,36 @@ class ComplexDataModule:
             )
             ir.missing_data.append(plan)
 
-        if plan.mechanism == MissingnessMechanism.UNRESOLVED:
+        if (
+            plan.provenance.status in {EvidenceStatus.CONFIRMED, EvidenceStatus.USER_CONFIRMED}
+            and not self._is_missing(plan.primary_method)
+        ):
+            return plan
+        binary_response_cmh = self._binary_response_cmh(endpoint, primary_method)
+        if binary_response_cmh and plan.provenance.status in {
+            EvidenceStatus.INFERRED, EvidenceStatus.MISSING
+        } and not self._source_missing_rule(plan):
+            plan.mechanism = MissingnessMechanism.UNRESOLVED
+            plan.primary_method = (
+                "Classify an unavailable primary-visit binary response as non-response, retain "
+                "the participant in the randomized analysis denominator, and apply the same "
+                "stratified primary analysis. Tabulate missing assessments and reasons by arm."
+            )
+            plan.sensitivity_method = (
+                "Repeat the stratified primary analysis under explicit arm-specific assignments "
+                "of missing responses other than death: all non-response, missing active-arm "
+                "response with placebo non-response, and active-arm non-response with missing "
+                "placebo response."
+            )
+            plan.tipping_point_rule = (
+                "Vary the number of non-death missing placebo responses assigned as responders "
+                "from zero to all such responses, rerun the primary contrast, and report the "
+                "first assignment that changes its conclusion."
+            )
+        elif plan.mechanism == MissingnessMechanism.UNRESOLVED:
             plan.mechanism = MissingnessMechanism.MAR
         if self._is_missing(plan.primary_method):
-            plan.primary_method = self._primary_missing_method(endpoint.endpoint_type)
+            plan.primary_method = self._primary_missing_method(endpoint, primary_method)
         if self._is_missing(plan.sensitivity_method):
             plan.sensitivity_method = self._sensitivity_missing_method(endpoint.endpoint_type)
         if self._is_missing(plan.tipping_point_rule):
@@ -170,8 +218,9 @@ class ComplexDataModule:
         plan.provenance = Provenance(
             status=EvidenceStatus.INFERRED,
             note=(
-                "MAR primary handling and MNAR delta sensitivity are explicit proposals because "
-                "the protocol did not specify a missing-data strategy."
+                "Endpoint- and model-compatible primary handling and a separate sensitivity "
+                "analysis are proposals because the protocol did not specify a missing-data "
+                "strategy."
             ),
         )
         add_clarification(
@@ -179,12 +228,39 @@ class ComplexDataModule:
             item_id=f"confirm-{plan.id}",
             module="complex_data",
             question=(
-                f"请确认估计目标 {estimand_id} 的 MAR 主假设、似然法主处理、"
-                "与终点类型匹配的 MNAR/信息性缺失敏感性分析及临界点规则。"
+                f"请确认估计目标 {estimand_id} 的缺失结局主处理、"
+                "与所选主模型匹配的敏感性分析及临界点规则。"
             ),
             paths=[f"missing_data.{ir.missing_data.index(plan)}"],
         )
         return plan
+
+    @staticmethod
+    def _source_missing_rule(plan: MissingDataPlan) -> bool:
+        return any(
+            term in item.quote.lower()
+            for item in plan.provenance.evidence
+            for term in ("missing", "imput", "non-respon", "nonrespon", "欠失", "缺失")
+        )
+
+    @staticmethod
+    def _binary_response_cmh(
+        endpoint: Endpoint, primary_method: AnalysisMethodSpec | None
+    ) -> bool:
+        if not ComplexDataModule._binary_response_endpoint(endpoint) or primary_method is None:
+            return False
+        model = primary_method.model.lower()
+        return "cochran-mantel-haenszel" in model or "cmh" in model
+
+    @staticmethod
+    def _binary_response_endpoint(endpoint: Endpoint) -> bool:
+        if endpoint.endpoint_type != EndpointType.BINARY:
+            return False
+        text = f"{endpoint.name} {endpoint.definition}".lower()
+        return any(
+            term in text
+            for term in ("responder", "response", "remission", "clearance", "achieving", "应答", "缓解")
+        )
 
     @staticmethod
     def _bind_missing_strategy(
@@ -193,7 +269,19 @@ class ComplexDataModule:
         plan: MissingDataPlan,
     ) -> None:
         for method in ir.analysis_methods:
-            if method.estimand_id == estimand_id and method.role != AnalysisRole.SENSITIVITY:
+            if (
+                method.estimand_id == estimand_id
+                and method.role != AnalysisRole.SENSITIVITY
+                and method.provenance.status in {EvidenceStatus.INFERRED, EvidenceStatus.MISSING}
+                and (
+                    not method.missing_data_strategy
+                    or (
+                        "non-response" in plan.primary_method.lower()
+                        and "model-compatible multiple imputation" in
+                        method.missing_data_strategy.lower()
+                    )
+                )
+            ):
                 method.missing_data_strategy = plan.primary_method
 
     @staticmethod
@@ -202,6 +290,8 @@ class ComplexDataModule:
         estimand_id: str,
         plan: MissingDataPlan,
     ) -> None:
+        if plan.provenance.status in {EvidenceStatus.CONFIRMED, EvidenceStatus.USER_CONFIRMED}:
+            return
         primary = next(
             (
                 method
@@ -215,6 +305,7 @@ class ComplexDataModule:
             for method in ir.analysis_methods
         ):
             return
+        assigned_response = "non-response" in plan.primary_method.lower()
         ir.analysis_methods.append(
             AnalysisMethodSpec(
                 id=f"analysis-{estimand_id}-sensitivity-mnar",
@@ -222,7 +313,8 @@ class ComplexDataModule:
                 role=AnalysisRole.SENSITIVITY,
                 endpoint_type=primary.endpoint_type,
                 analysis_population_id=primary.analysis_population_id,
-                model=plan.sensitivity_method or "delta-adjusted pattern-mixture model",
+                model=(primary.model if assigned_response else
+                       plan.sensitivity_method or "delta-adjusted pattern-mixture model"),
                 effect_measure=primary.effect_measure,
                 test_method=(
                     "Repeat the primary contrast across the prespecified departure grid and "
@@ -230,11 +322,18 @@ class ComplexDataModule:
                 ),
                 covariates=list(primary.covariates),
                 missing_data_strategy=plan.sensitivity_method,
-                assumptions=[
-                    "missing not at random",
-                    "the departure grid spans clinically plausible departures from the primary assumption",
-                ],
+                assumptions=(
+                    ["missing-response assignments span unfavorable and favorable outcomes"]
+                    if assigned_response else
+                    [
+                        "missing not at random",
+                        "the departure grid spans clinically plausible departures from the primary assumption",
+                    ]
+                ),
                 rationale=(
+                    "This sensitivity analysis varies the primary missing-response assignment "
+                    "and measures robustness by a tipping point."
+                    if assigned_response else
                     "This sensitivity analysis changes the MAR assumption in the primary analysis "
                     "to explicit MNAR departures and measures robustness by a tipping point."
                 ),
@@ -268,7 +367,11 @@ class ComplexDataModule:
         return "discontinuation"
 
     @staticmethod
-    def _primary_missing_method(endpoint_type: EndpointType) -> str:
+    def _primary_missing_method(
+        endpoint: Endpoint, primary_method: AnalysisMethodSpec | None
+    ) -> str:
+        endpoint_type = endpoint.endpoint_type
+        model = primary_method.model.lower() if primary_method else ""
         if endpoint_type == EndpointType.TIME_TO_EVENT:
             return (
                 "Use all observed event and censoring times; censor event-free participants at "
@@ -281,17 +384,38 @@ class ComplexDataModule:
                 "baseline outcome/risk factors and observed follow-up; fit the primary binary "
                 "model in each imputed data set and combine estimates using Rubin's rules."
             )
-        if endpoint_type in {EndpointType.CONTINUOUS, EndpointType.ORDINAL}:
+        if endpoint_type == EndpointType.CONTINUOUS:
+            if "mixed" in model or "repeated" in model:
+                baseline = (
+                    "baseline and post-baseline values"
+                    if "baseline value" in model else "scheduled outcome values"
+                )
+                return (
+                    "Use the likelihood-based longitudinal primary model with all observed "
+                    f"{baseline} and no single imputation, under MAR conditional on observed "
+                    "outcomes and prespecified predictors."
+                )
             return (
-                "Use the likelihood-based longitudinal primary model with every observed baseline "
-                "and post-baseline value and no single imputation, under MAR conditional on "
-                "observed outcomes and prespecified baseline predictors."
+                "Use model-compatible multiple imputation under MAR for an unavailable "
+                "single-timepoint outcome, conditioning on treatment and observed predictors; "
+                "refit the primary continuous-outcome model in each imputed data set and combine "
+                "estimates using Rubin's rules."
+            )
+        if endpoint_type == EndpointType.ORDINAL:
+            return (
+                "Use model-compatible ordinal multiple imputation under MAR, conditioning on "
+                "treatment and observed predictors; refit the primary ordinal model in each "
+                "imputed data set and combine estimates using Rubin's rules."
             )
         if endpoint_type == EndpointType.COUNT:
+            offset = (
+                " and its prespecified exposure offset"
+                if "offset" in model else ""
+            )
             return (
-                "Fit the primary count model using observed follow-up and the prespecified exposure "
-                "offset; impute missing covariates under MAR and summarize follow-up exposure and "
-                "reasons for incomplete observation by treatment."
+                "Fit the primary count model using observed outcomes"
+                f"{offset} under MAR conditional on observed predictors; summarize missing "
+                "counts and their reasons by treatment, and impute missing covariates when needed."
             )
         return (
             "Analyze all observed endpoint data and describe the amount, timing and reasons for "

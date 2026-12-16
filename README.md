@@ -9,14 +9,14 @@
 - 支持 DOCX、PDF、TXT 和 Markdown 研究材料接入，按来源文件和位置形成证据块。
 - 通过官方 `deepseek-harness-sdk` 启动 DeepSeek Harness 的 SDK profile，复用 Agent Loop、模型适配、会话和事件日志。
 - 以版本化 `SAP-IR` 保存研究设计、样本量、随机化、访视、终点、估计目标、分析集、分析方法、推导规则、伴发事件、缺失数据、安全性规则和 TFL 规格。
-- 将证据提取拆为研究设计、终点与估计目标、分析人群与安全性、统计分析四个领域调用，避免一次性巨大 JSON 导致的遗漏和 max-token 失败。
+- 研究设计、终点、估计目标、分析人群与安全性、统计分析分别提取。系统根据模型窗口分配原文预算，读取 PDF 书签和字段批注，支持中英文检索。生成后可下载[证据覆盖报告](docs/architecture.md#证据预算与覆盖核查)。
 - 统计分析方法设计模块只保留方案支持的方法；方案沉默时生成精确待确认项，不再仅根据终点类型自动套用 ANCOVA、Logistic 或负二项模型。
 - 复杂数据处理模块分别维护 `IntercurrentEventPlan` 与 `MissingDataPlan`；不会为所有终点自动填入 MAR、MNAR、tipping point 或固定的伴发事件策略。
 - 安全性分析模块显式记录 TEAE 时间窗、MedDRA 版本、SOC/PT 层级和分母；不会把疗效人群临时当作安全性人群。
 - TFL 规格模块：把分析方法转换为 `TFLSpec`，输出可编辑 Word 表壳并与分析人群、方法和分母建立引用。
 - 确定性规则引擎：检查引用、必填字段、主分析唯一性、来源状态、安全性口径和 TFL 完整性。
 - 验证修复闭环：结构错误触发最多两轮最小 JSON Pointer patch 修复；仍有错误时阻断导出。
-- SAP 正文按13个章节顺序生成；生成每个章节时都会携带此前全部章节、统一 SAP-IR 和研究级一致性合同，最后再执行一次全篇一致性审查。
+- SAP 正文按 13 章顺序生成，参考相关原文、统一研究摘要、对应 SAP-IR 字段和前文摘要，再逐章复核。
 - 条件化决策支持模块覆盖 native 基线最常见的失分点：样本量与分析人群、主分析合同、估计目标、伴发事件、缺失数据、敏感性分析、安全性、变量推导和具体 TFL 表壳。模块输出始终标记为 `conditional_proposal` 或 `unresolved`，不会冒充方案事实。
 - Benchmark 评分：内置七类专项 Rubrics，可使用确定性规则评分，也可通过 DeepSeek Harness 执行 LLM-as-a-Judge。
 - FastAPI 与本地审核界面：创建项目、上传材料、执行生成、查看检查问题和下载产物。
@@ -35,7 +35,7 @@ sapgen_rebuild/
     domain/              SAP-IR 与规则引擎
     harness/             DeepSeek Harness SDK 适配层
     ingest/              文档解析与证据块
-    modules/             四个 SAP 专项模块
+    modules/             SAP 专项统计模块
     exporters/           SAP 与 TFL Word 导出
     web/                 本地审核界面
   tests/                 单元和端到端测试
@@ -158,12 +158,35 @@ $env:SAPGEN_DSH_PROFILE = 'sapgen'
 脚本输出 DSH 均分、native LLM 基线和同题配对差值；当当前仓库没有 native 运行结果时，
 使用 `benchmark/baselines/direct_llm_native_scores.csv` 中不含答案内容的冻结历史分数。
 
+## Claude / GPT / Gemini 原生生成评测
+
+使用 `.env.local` 中的 `QNY_API_KEY`，经七牛云兼容接口运行 `claude-4.6-opus`、
+`openai/gpt-5.2`、`gemini-3.1-pro-preview`。三个模型共用现有 20 题输入、
+`direct_llm_native` 单次生成提示、输出上限和默认采样设置。所有候选稿均由
+`deepseek/deepseek-v4.1-flash` 使用同一套 SAP7 要求评分。
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run-frontier-benchmark.py --phase preflight
+.\.venv\Scripts\python.exe scripts\run-frontier-benchmark.py --phase all
+```
+
+新批次写入 `benchmark/experiment/batches/frontier-<时间戳>/`，包括 `manifest.json`、
+逐题候选稿、生成记录、评分记录、`scores.csv` 和 `summary.json`。中断后用输出的批次名续跑：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run-frontier-benchmark.py --phase all --batch frontier-YYYYMMDD-HHMMSS --resume
+```
+
+`--model claude|gpt|gemini` 可只运行指定模型。续跑会跳过已完成且候选稿哈希一致的题目。
+最终比较应同时报告各模型成功评分题数；不足 20 题的均分不应直接与全量均分比较。
+
 ## 产物
 
 每次运行在 `.runtime/data/<project-id>/runs/<run-id>/` 中生成：
 
 - `sap-ir.json`：统一分析决策与来源状态。
 - `validation-report.json`：结构化规则问题。
+- `evidence-coverage.json` 记录各文件的解析量、分阶段输入覆盖、批注数和 SAP-IR 引用数。
 - `sap-draft.md`：便于版本对比的草稿。
 - `sap-draft.docx`：可编辑 SAP 草稿。
 - `tfl-shells.docx`：可编辑 TFL 表壳。

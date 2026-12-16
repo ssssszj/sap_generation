@@ -487,7 +487,6 @@ class TFLSpecificationModule:
         population = _primary_population(ir)
         endpoints = [item for item in ir.endpoints if item.priority == "primary"]
         endpoints.extend(item for item in ir.endpoints if item.priority == "secondary")
-        endpoints = endpoints[:6]
         if population is None:
             _add_support(
                 ir,
@@ -506,11 +505,20 @@ class TFLSpecificationModule:
             )
             return ir
         existing_ids = {item.id for item in ir.tfl_specs}
+        estimand_endpoint = {item.id: item.endpoint_id for item in ir.estimands}
+        methods_by_endpoint: dict[str, set[str]] = {}
+        for method in ir.analysis_methods:
+            endpoint_id = estimand_endpoint.get(method.estimand_id)
+            if endpoint_id:
+                methods_by_endpoint.setdefault(endpoint_id, set()).add(method.id)
         table_number = len(ir.tfl_specs) + 1
         for endpoint in endpoints:
             spec_id = f"tfl-descriptive-{endpoint.id}"
+            title = f"Descriptive summary of {endpoint.name}"
             if spec_id in existing_ids or any(
-                endpoint.name.lower() in item.title.lower() for item in ir.tfl_specs
+                title.casefold() == item.title.casefold()
+                or bool(set(item.source_analysis_ids) & methods_by_endpoint.get(endpoint.id, set()))
+                for item in ir.tfl_specs
             ):
                 continue
             rows, statistics, unit = self._layout(endpoint.endpoint_type)
@@ -522,7 +530,7 @@ class TFLSpecificationModule:
                     id=spec_id,
                     number=f"Table 14.2.{table_number}",
                     kind="table",
-                    title=f"Descriptive summary of {endpoint.name}",
+                    title=title,
                     population_id=population.id,
                     rows=rows,
                     columns=columns,

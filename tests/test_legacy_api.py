@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from types import SimpleNamespace
+
+from docx import Document
 
 from sapgen.api import create_app
 from sapgen.config import Settings
@@ -59,12 +62,17 @@ def test_document_export_keeps_binary_contract(tmp_path) -> None:
     endpoint = _endpoint(app, "/ai/v1/sap/document/export")
     for fmt, signature in (("docx", b"PK"), ("pdf", b"%PDF")):
         response = _run(endpoint(RequestStub({
-            "format": fmt, "filename": "SAP-测试", "documentContent": "# 统计分析计划\n正文",
+            "format": fmt,
+            "filename": "SAP-测试",
+            "documentContent": "# 统计分析计划\n正文\n\n| 组别 | 终点 |\n| --- | --- |\n| A | 应答 |",
         })))
         assert response.status_code == 200
         assert response.body.startswith(signature)
         assert int(response.headers["content-length"]) == len(response.body)
         assert "filename*=UTF-8''" in response.headers["content-disposition"]
+        if fmt == "docx":
+            table = Document(BytesIO(response.body)).tables[0]
+            assert [cell.text for cell in table.rows[1].cells] == ["A", "应答"]
 
 
 def test_demo_upload_error_shape(tmp_path) -> None:
